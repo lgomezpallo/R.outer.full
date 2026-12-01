@@ -1,10 +1,56 @@
 from __future__ import annotations
 import json
+import os
 import httpx
 from .billing import CLOUDFLARE_PAID_ONLY, offline_only
 from .modality_contract import completion_transport_error
 from .registry import RegisteredProvider
 from .types import RouteRequest
+
+
+# Provider stop reasons that mean "the output budget ended the answer".
+TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+
+
+def max_output_tokens() -> int:
+    """Explicit completion budget.
+
+    An omitted max_tokens lets each provider apply its own default, which is
+    often small enough to cut a real answer mid-sentence with no error.
+    """
+    raw = os.getenv("ROUTER_MAX_OUTPUT_TOKENS", "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 2048
+    if value == 0:
+        return 0  # explicit opt-out: let the provider pick its own budget
+    return value if 256 <= value <= 8192 else 2048
+
+
+def finish_reason_from(raw: dict | None) -> str | None:
+    """Normalize the provider stop reason across the three wire protocols."""
+    if not isinstance(raw, dict):
+        return None
+    for choice in raw.get("choices") or ():
+        if isinstance(choice, dict):
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                return reason
+    stop = raw.get("stop_reason")  # Anthropic
+    if isinstance(stop, str) and stop:
+        return "length" if stop == "max_tokens" else stop
+    for candidate in raw.get("candidates") or ():  # Gemini
+        if isinstance(candidate, dict):
+            reason = candidate.get("finishReason")
+            if isinstance(reason, str) and reason:
+                return "length" if reason in {"MAX_TOKENS", "MAX_OUTPUT_TOKENS"} else reason.lower()
+    return None
+
+
+def is_truncated(finish_reason: str | None) -> bool:
+    """True when the provider says the answer stopped at the token limit."""
+    return (finish_reason or "").strip().lower() in TRUNCATED_FINISH_REASONS
 
 
 def _is_cloudflare_workers_ai(base_url: str) -> bool:
@@ -461,15 +507,24 @@ class ProviderClient:
 
     def _openai_compatible(self, provider: RegisteredProvider, model: str, req: RouteRequest) -> tuple[str, dict]:
         self._require_billing_eligible(provider, model)
-        payload = {"model": model, "messages": self._messages(req), "temperature": 0.2}
+        payload = {
+            "model": model,
+            "messages": self._messages(req),
+            "temperature": 0.2,
+        }
+        budget = max_output_tokens()
+        if budget:
+            payload["max_tokens"] = budget
         base = provider.spec.base_url.rstrip("/")
         chat_path = "/v1/chat/completions" if _is_cloudflare_workers_ai(base) else "/chat/completions"
+        headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
         with httpx.Client(timeout=req.timeout_s, follow_redirects=False, trust_env=False) as client:
-            response = client.post(
-                base + chat_path,
-                headers={"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"},
-                json=payload,
-            )
+            response = client.post(base + chat_path, headers=headers, json=payload)
+            if budget and response.status_code == 400:
+                # A free endpoint may cap the completion budget instead of
+                # clamping it. Losing the request is worse than a short answer.
+                payload.pop("max_tokens", None)
+                response = client.post(base + chat_path, headers=headers, json=payload)
             response.raise_for_status()
             data = response.json()
         text = data["choices"][0]["message"]["content"]

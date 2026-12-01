@@ -39,6 +39,10 @@ class Attempt:
     latency_ms: int
     error: str | None = None
     phase: str = "execute"
+    # The provider's own stop reason, normalized. Callers use it to tell a
+    # finished answer from one the output budget cut, instead of guessing.
+    finish_reason: str | None = None
+
 
 @dataclass
 class RouteResponse:
@@ -50,3 +54,4 @@ class RouteResponse:
     decisions: list[Decision]
     error: str | None = None
     raw: dict[str, Any] | None = None
+    finish_reason: str | None = None

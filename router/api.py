@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .billing import offline_only
 from .catalog import ModelSpec, ProviderCatalog, ProviderSpec
+from .client import is_truncated
 from .router import Router
 from .security import validate_provider_base_url
 from .storage import RouterStore
@@ -833,6 +834,10 @@ def route(payload: RouteInput, app_identity: str = Depends(require_auth)):
         "attempts": [a.__dict__ for a in result.attempts],
         "decisions": [d.__dict__ for d in result.decisions],
         "orchestration": (result.raw or {}).get("orchestration"),
+        # Hard completion signal: callers must not have to infer a cut answer
+        # from the text. None means the provider did not report one.
+        "finish_reason": result.finish_reason,
+        "truncated": is_truncated(result.finish_reason),
     }
 
 
@@ -873,7 +878,7 @@ def openai_chat(payload: OpenAIChatInput, app_identity: str = Depends(require_au
         "choices": [{
             "index": 0,
             "message": {"role": "assistant", "content": result.text},
-            "finish_reason": "stop",
+            "finish_reason": "length" if is_truncated(result.finish_reason) else "stop",
         }],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         "router": {"provider": result.provider, "model": result.model},

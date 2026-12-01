@@ -6,7 +6,7 @@ from uuid import uuid4
 import httpx
 from .billing import offline_only
 from .catalog import ProviderCatalog
-from .client import ProviderClient
+from .client import ProviderClient, finish_reason_from
 from .fallback_policy import retry_after_seconds
 from .orchestrator import Orchestrator
 from .modality_contract import completion_transport_error
@@ -233,7 +233,11 @@ class Router:
                     if self.store is not None:
                         self.store.save_provider_runtime(provider.spec.id, provider.state)
                         self.store.save_model_runtime(provider.spec.id, decision.model, provider.state.model(decision.model))
-                    attempts.append(Attempt(decision.provider, decision.model, True, latency, phase=phase))
+                    finish_reason = finish_reason_from(raw)
+                    attempts.append(Attempt(
+                        decision.provider, decision.model, True, latency,
+                        phase=phase, finish_reason=finish_reason,
+                    ))
                     if self.store is not None:
                         self.store.record_metric(
                             request_id=request_id,
@@ -245,7 +249,10 @@ class Router:
                             latency_ms=latency,
                             success=True,
                         )
-                    return RouteResponse(True, text, decision.provider, decision.model, attempts, decisions, raw=raw)
+                    return RouteResponse(
+                        True, text, decision.provider, decision.model,
+                        attempts, decisions, raw=raw, finish_reason=finish_reason,
+                    )
                 except (httpx.TimeoutException, httpx.HTTPError, RuntimeError, KeyError, IndexError, TypeError, ValueError) as exc:
                     latency = int((perf_counter() - started) * 1000)
                     error = f"{type(exc).__name__}: {exc}"

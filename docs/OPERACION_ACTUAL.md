@@ -45,6 +45,14 @@ curl -sS http://127.0.0.1:8000/api/router/status
 ## Procedimiento de mantenimiento
 Al modificar cualquier componente: registrar motivo, ubicación, servicio, dependencias, secreto por **nombre y ubicación solamente**, prueba efectuada y pendientes. No declarar finalizada una integración hasta probar un caso real de extremo a extremo.
 
+## Corte de respuestas y presupuesto de salida (2026-12-08)
+- Motivo: IAchat recibía respuestas cortadas a media frase. El Router omitía `max_tokens`, así que cada proveedor aplicaba su tope por defecto, y además informaba siempre `finish_reason: "stop"`, ocultando el corte.
+- Código en `origin/main` (commit `8f46e6e`): presupuesto de salida explícito y acotado en `router/client.py`, normalización de `finish_reason` en los tres protocolos (OpenAI, Anthropic, Gemini), reintento sin `max_tokens` si un endpoint gratuito responde 400, y señal de corte expuesta en `router/api.py` (`finish_reason`, `truncated`; `/v1/chat/completions` devuelve `length` en lugar de `stop`).
+- Variable: `ROUTER_MAX_OUTPUT_TOKENS` (por defecto 2048; rango útil 256–8192; `0` = no enviar tope y dejar que decida el proveedor). Se define en systemd, nunca en Git.
+- Prueba efectuada: `tests/test_finish_reason_signal.py` (8 casos, offline, en verde).
+- **Pendiente en Oracle**: la VM no responde en el puerto 22, por lo que el último despliegue exitoso sigue siendo el del 2026-10-25 y allí corre una versión anterior. IAchat seguirá viendo cortes sin señal hasta desplegar.
+- **Pendiente en IAchat**: consumir `truncated`/`finish_reason` y pedir la continuación cuando la respuesta se corte.
+
 ## Cambio de conversación estructurada (2026-10-10)
 - Router acepta ahora el campo opcional `conversation` con turnos `role/content` en `/route`, manteniendo `context` para instrucciones y compatibilidad con clientes anteriores.
 - IAchat envía historial de usuario/asistente en `conversation`, en lugar de aplanarlo dentro de `context`.

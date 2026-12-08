@@ -7,6 +7,39 @@ from .types import RouteRequest, RouteResponse
 ANALYSIS_ROLES = ("understand", "inspect", "design", "evaluate", "verify", "reserve")
 EXECUTION_ROLES = ("plan", "execute", "integrate", "recover", "coordinate", "reserve")
 
+# Decomposition exists to fit the free pool. A work item that is too long for a
+# cheap model to answer whole is sliced here, and the planner is asked for small
+# items instead of one oversized subtask.
+SMALL_SUBTASK_CHARS = 700
+
+
+def _small_chunks(text: str, limit: int = SMALL_SUBTASK_CHARS) -> list[str]:
+    """Slice one work item into pieces a free model can answer whole."""
+    if len(text) <= limit:
+        return [text]
+    pieces: list[str] = []
+    current = ""
+    for sentence in (part.strip() for part in re.split(r"(?<=[.;:!?])\s+|\n+", text)):
+        if not sentence:
+            continue
+        while len(sentence) > limit:
+            if current:
+                pieces.append(current)
+                current = ""
+            cut = sentence.rfind(" ", 0, limit + 1)
+            pieces.append(sentence[: cut if cut > 0 else limit].strip())
+            sentence = sentence[cut if cut > 0 else limit :].strip()
+        if not sentence:
+            continue
+        if current and len(current) + 1 + len(sentence) > limit:
+            pieces.append(current)
+            current = sentence
+        else:
+            current = f"{current} {sentence}".strip()
+    if current:
+        pieces.append(current)
+    return pieces or [text]
+
 @dataclass(frozen=True)
 class PlannedSubtask:
     id: str
@@ -27,18 +60,39 @@ class Orchestrator:
     def __init__(self, router) -> None:
         self.router = router
 
-    def should_decompose(self, req: RouteRequest) -> bool:
+    def _shortage_reason(self, req: RouteRequest) -> str | None:
+        # Pool knowledge belongs to the transport; fakes and pure planners
+        # simply have no opinion about it.
+        check = getattr(self.router, "decomposition_shortage", None)
+        return check(req) if check is not None else None
+
+    def decompose_reason(self, req: RouteRequest) -> str | None:
+        """Why this request is split, or None to route it whole.
+
+        Images are never decomposed. An explicit caller decision wins. Without
+        one, a request is split when the free pool cannot serve it whole (a
+        stronger provider is missing, not merely a longer task) or when its
+        size and wording show several work items.
+        """
         # Planning/subtasks do not forward images; preserve multimodal input
         # by routing the original request directly, even when decompose=True.
         if req.images:
-            return False
+            return None
         if req.decompose is not None:
-            return req.decompose
+            return "caller_forced" if req.decompose else None
+        shortage = self._shortage_reason(req)
+        if shortage is not None:
+            return shortage
         text = req.task.strip()
         if len(text) >= 900 or len(req.requirements) >= 3:
-            return True
+            return "task_too_large"
         signals = ("analiza y", "revisá y", "compará", "implementá", "armá", "diseñá", "paso a paso", "de punta a punta", "integrá")
-        return sum(1 for signal in signals if signal in text.lower()) >= 2
+        if sum(1 for signal in signals if signal in text.lower()) >= 2:
+            return "multiple_steps"
+        return None
+
+    def should_decompose(self, req: RouteRequest) -> bool:
+        return self.decompose_reason(req) is not None
 
     def _parse_plan(self, text: str, req: RouteRequest) -> TaskPlan:
         start, end = text.find("{"), text.rfind("}")
@@ -79,7 +133,13 @@ class Orchestrator:
 
     def _fallback_plan(self, req: RouteRequest) -> TaskPlan:
         chunks = [x.strip(" -\t") for x in re.split(r"\n+|(?<=[.;])\s+", req.task) if x.strip()]
-        chunks = (chunks if len(chunks) > 1 else [req.task])[: min(req.max_subtasks, 50)]
+        chunks = chunks if len(chunks) > 1 else [req.task]
+        # One huge item must not become one unbounded subtask: a free model has
+        # to receive a small, answerable piece.
+        split: list[str] = []
+        for chunk in chunks:
+            split.extend(_small_chunks(chunk))
+        chunks = split[: min(req.max_subtasks, 50)]
         subtasks = tuple(
             PlannedSubtask(
                 f"s{i}",
@@ -130,6 +190,8 @@ class Orchestrator:
         }
         task = (
             "Break the task into only the work items that are actually needed. "
+            "Keep every subtask small (at most " + str(SMALL_SUBTASK_CHARS) + " characters): "
+            "split long work into consecutive subtasks a cheap model can answer whole. "
             "Use roles from analysis or execution lanes. "
             "Importance is 0-100. Return JSON only. Maximum subtasks: "
             + str(max(1, min(req.max_subtasks, 50)))
@@ -197,7 +259,8 @@ class Orchestrator:
 
 
     def process(self, req: RouteRequest) -> RouteResponse:
-        if not self.should_decompose(req):
+        reason = self.decompose_reason(req)
+        if reason is None:
             return self.router.route(req, phase="direct")
 
         planning = self.router.route(self._planning_request(req), phase="plan")
@@ -347,6 +410,7 @@ class Orchestrator:
 
         trace = {
             "plan": plan.summary,
+            "decompose_reason": reason,
             "subtasks": results,
             "verification": verification_text,
         }

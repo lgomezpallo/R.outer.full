@@ -127,6 +127,26 @@ class Router:
             state.ewma_latency_ms = item["latency_ms"]
 
 
+    def decomposition_shortage(self, req: RouteRequest) -> str | None:
+        """Report when the explicitly free pool cannot serve a request whole.
+
+        A caller asking for a model class (for example "strong") gets evidence,
+        not silence: when no explicitly free, currently eligible model has that
+        class, the task is split so the free pool answers the parts, instead of
+        being silently downgraded to one weaker whole-task answer. Splitting
+        creates no capability; it only redistributes the work.
+        """
+        if req.images or not req.preferred_model_class or offline_only():
+            return None
+        probe = replace(req, required_capabilities=effective_required_capabilities(req))
+        for provider in self.registry.all():
+            for model in provider.spec.models:
+                if model.model_class != req.preferred_model_class:
+                    continue
+                if ineligibility_reason(provider, model, probe) is None:
+                    return None
+        return "preferred_model_class_unavailable"
+
     def process(self, req: RouteRequest) -> RouteResponse:
         # A specialist artifact must not trigger a chat-based planner first.
         unsupported = completion_transport_error(req)

@@ -2,6 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -90,6 +91,17 @@ class RouterStore:
                     claimed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (provider_id, model_id, capability)
                 );
+                CREATE TABLE IF NOT EXISTS delegated_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    external_id TEXT,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS delegated_jobs_state_idx
+                    ON delegated_jobs(state, updated_at);
                 CREATE TABLE IF NOT EXISTS app_tokens (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
@@ -106,6 +118,55 @@ class RouterStore:
                 conn.execute("ALTER TABLE provider_runtime ADD COLUMN cooldown_strikes INTEGER NOT NULL DEFAULT 0")
             if "last_failure_kind" not in columns:
                 conn.execute("ALTER TABLE provider_runtime ADD COLUMN last_failure_kind TEXT")
+
+
+    def save_delegated_job(self, record: dict) -> None:
+        """Persist one delegated job. Payloads carry no credentials by contract."""
+        payload = json.dumps(record, sort_keys=True)
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "kind": record["kind"],
+                    "parameters": record.get("parameters") or {},
+                    "expected_artifacts": record.get("expected_artifacts") or [],
+                    "timeout_s": record.get("timeout_s"),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO delegated_jobs"
+                " (job_id, kind, state, fingerprint, external_id, payload, updated_at)"
+                " VALUES (?,?,?,?,?,?, CURRENT_TIMESTAMP)"
+                " ON CONFLICT(job_id) DO UPDATE SET"
+                " kind=excluded.kind, state=excluded.state, fingerprint=excluded.fingerprint,"
+                " external_id=excluded.external_id, payload=excluded.payload,"
+                " updated_at=CURRENT_TIMESTAMP",
+                (
+                    record["id"],
+                    record["kind"],
+                    record["state"],
+                    fingerprint,
+                    record.get("external_id"),
+                    payload,
+                ),
+            )
+
+
+    def load_delegated_jobs(self, limit: int = 200) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM delegated_jobs ORDER BY updated_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        records = []
+        for row in rows:
+            try:
+                records.append(json.loads(row["payload"]))
+            except (TypeError, ValueError):
+                continue
+        return records
 
 
     def _key_bytes(self) -> bytes:

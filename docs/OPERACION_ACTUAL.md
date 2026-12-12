@@ -52,7 +52,8 @@ Al modificar cualquier componente: registrar motivo, ubicación, servicio, depen
 - Variable: `ROUTER_MAX_OUTPUT_TOKENS` (por defecto 2048; rango útil 256–8192; `0` = no enviar tope y dejar que decida el proveedor). Se define en systemd, nunca en Git.
 - Prueba efectuada: `tests/test_finish_reason_signal.py` (8 casos, offline, en verde).
 - **Desplegado en Oracle el 2026-12-12** (commit `89317d0`) por `git pull` y reinicio de `router.service`. Verificado con `curl -N`: `/route` devuelve los deltas por separado, cierra con `finish_reason` y `[DONE]`, y el mismo pedido sin `stream` sigue devolviendo JSON con el campo `text`.
-- **Pendiente**: el despliegue por CI no funciona en la VM nueva porque la clave del secret `ORACLE_SSH_PRIVATE_KEY` no está en `authorized_keys`. Hasta corregirlo, el despliegue es manual desde la VM.
+- **Despliegue por CI restablecido el 2026-12-12**: se generó una clave nueva, se autorizó en `~/.ssh/authorized_keys` de la VM y se cargó en `ORACLE_SSH_PRIVATE_KEY`. `ORACLE_SSH_HOST` y `ORACLE_SSH_KNOWN_HOSTS` se actualizaron con `144.22.213.171`. `preflight` y `deploy` terminaron en verde, y la VM quedó en `main`.
+- **Pendiente en IAchat**: consumir `truncated`/`finish_reason` y usar el stream de `/route`.
 - **Pendiente en IAchat**: consumir `truncated`/`finish_reason` y pedir la continuación cuando la respuesta se corte.
 
 ## Cambio de conversación estructurada (2026-10-10)

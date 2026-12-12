@@ -342,6 +342,136 @@ class Router:
         )
 
 
+    def supports_streaming(self) -> bool:
+        """Whether this deployment can hand tokens over while they arrive."""
+        return hasattr(self.client, "stream") and not offline_only()
+
+
+    def stream(self, req: RouteRequest):
+        """Yield live answer events in the same ranking order as route().
+
+        Eligibility, cooldown and fallback rules are the same. The difference
+        is that text leaves as it arrives. Decomposition is skipped here: a
+        planner call before the first token would stall the stream.
+        Events: {"delta": str}, {"finish": reason|None} or {"ok": False}.
+        """
+        unsupported = completion_transport_error(req)
+        if unsupported is not None or offline_only():
+            yield {"ok": False, "error": unsupported or "no_eligible_provider"}
+            return
+        required = effective_required_capabilities(req)
+        if required != req.required_capabilities:
+            req = replace(req, required_capabilities=required)
+        decisions = rank(self.registry.all(), req)
+        if not decisions:
+            yield {"ok": False, "error": "no_eligible_provider"}
+            return
+
+        request_id = str(uuid4())
+        by_id = {p.spec.id: p for p in self.registry.all()}
+        blocked_providers: set[str] = set()
+        attempt_number = 0
+
+        for decision in decisions:
+            if decision.provider in blocked_providers:
+                continue
+            provider = by_id.get(decision.provider)
+            if provider is None:
+                continue
+            model_spec = next((m for m in provider.spec.models if m.id == decision.model), None)
+            if model_spec is None or ineligibility_reason(provider, model_spec, req) is not None:
+                continue
+            for attempt_index in range(self.max_retries + 1):
+                # Same last-mile recheck as route(): catalog, evidence,
+                # cooldowns and billing may change after ranking.
+                model_spec = next((m for m in provider.spec.models if m.id == decision.model), None)
+                if model_spec is None or ineligibility_reason(provider, model_spec, req) is not None:
+                    break
+                started = perf_counter()
+                sent = 0
+                finish_reason: str | None = None
+                attempt_number += 1
+                try:
+                    for kind, payload in self.client.stream(provider, decision.model, req):
+                        if kind == "delta":
+                            sent += 1
+                            yield {"delta": payload}
+                        elif kind == "finish":
+                            finish_reason = payload
+                    if sent == 0:
+                        raise RuntimeError("empty_provider_response")
+                    latency = int((perf_counter() - started) * 1000)
+                    provider.state.mark_success(decision.model, latency)
+                    if self.store is not None:
+                        self.store.save_provider_runtime(provider.spec.id, provider.state)
+                        self.store.save_model_runtime(
+                            provider.spec.id, decision.model,
+                            provider.state.model(decision.model),
+                        )
+                        self.store.record_metric(
+                            request_id=request_id,
+                            application_name=req.application_name,
+                            provider_id=decision.provider,
+                            model_id=decision.model,
+                            phase="stream",
+                            attempt_number=attempt_number,
+                            latency_ms=latency,
+                            success=True,
+                        )
+                    yield {"finish": finish_reason}
+                    return
+                except (httpx.TimeoutException, httpx.HTTPError, RuntimeError, KeyError, IndexError, TypeError, ValueError) as exc:
+                    latency = int((perf_counter() - started) * 1000)
+                    error = f"{type(exc).__name__}: {exc}"
+                    retryable, provider_wide, error_type, error_code, cooldown = self._classify_failure(exc)
+                    if (provider.spec.id == "openrouter"
+                            and (decision.model.endswith(":free") or decision.model == "openrouter/free")
+                            and (isinstance(exc, httpx.HTTPStatusError)
+                                 or isinstance(exc, httpx.TransportError))):
+                        retryable = False
+                    if self.store is not None:
+                        self.store.record_metric(
+                            request_id=request_id,
+                            application_name=req.application_name,
+                            provider_id=decision.provider,
+                            model_id=decision.model,
+                            phase="stream",
+                            attempt_number=attempt_number,
+                            latency_ms=latency,
+                            success=False,
+                            error_type=error_type,
+                            error_code=error_code,
+                        )
+                    provider.state.mark_failure(
+                        decision.model,
+                        error,
+                        cooldown if (sent or not retryable or provider_wide) else 0.0,
+                        failure_kind=error_type,
+                        provider_wide=provider_wide,
+                    )
+                    if self.store is not None:
+                        self.store.save_provider_runtime(provider.spec.id, provider.state)
+                        self.store.save_model_runtime(
+                            provider.spec.id, decision.model,
+                            provider.state.model(decision.model),
+                        )
+                    if sent:
+                        # Part of the answer already left. A second provider
+                        # would glue two different answers together.
+                        yield {"ok": False}
+                        return
+                    if retryable and attempt_index < self.max_retries and not provider_wide:
+                        continue
+                    if provider_wide:
+                        blocked_providers.add(decision.provider)
+                    break
+
+        yield {
+            "ok": False,
+            "error": "all_attempts_failed" if attempt_number else "no_eligible_provider",
+        }
+
+
     def verify_capability(self, provider_id: str, model_id: str, capability: str) -> dict:
         provider = next((item for item in self.registry.all() if item.spec.id == provider_id), None)
         if provider is None:

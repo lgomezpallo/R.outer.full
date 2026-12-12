@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import os
+from typing import Iterator
 import httpx
 from .billing import CLOUDFLARE_PAID_ONLY, offline_only
 from .modality_contract import completion_transport_error
@@ -51,6 +52,31 @@ def finish_reason_from(raw: dict | None) -> str | None:
 def is_truncated(finish_reason: str | None) -> bool:
     """True when the provider says the answer stopped at the token limit."""
     return (finish_reason or "").strip().lower() in TRUNCATED_FINISH_REASONS
+
+
+def sse_objects(response: httpx.Response) -> Iterator[dict]:
+    """Yield decoded JSON objects from one upstream SSE body.
+
+    Lines are handed over as they arrive, so the caller can forward a token
+    before the provider finished the answer.
+    """
+    for line in response.iter_lines():
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "replace")
+        line = line.strip()
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        if not data:
+            continue
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            yield obj
 
 
 def _is_cloudflare_workers_ai(base_url: str) -> bool:
@@ -110,6 +136,31 @@ class ProviderClient:
             return self._anthropic(provider, model, req)
         if protocol == "gemini":
             return self._gemini(provider, model, req)
+        raise RuntimeError(f"unsupported_protocol:{protocol}")
+
+
+    def stream(
+        self, provider: RegisteredProvider, model: str, req: RouteRequest
+    ) -> Iterator[tuple[str, str | None]]:
+        """Yield ("delta", text) as tokens arrive, then ("finish", stop_reason).
+
+        A caller that cannot stream must use complete() instead: this raises
+        before any bytes are read, so the endpoint can fall back to JSON.
+        """
+        unsupported = completion_transport_error(req)
+        if unsupported is not None:
+            raise RuntimeError(unsupported)
+        self._require_billing_eligible(provider, model)
+        protocol = provider.spec.protocol
+        if protocol == "openai-compatible":
+            yield from self._openai_compatible_stream(provider, model, req)
+            return
+        if protocol == "anthropic":
+            yield from self._anthropic_stream(provider, model, req)
+            return
+        if protocol == "gemini":
+            yield from self._gemini_stream(provider, model, req)
+            return
         raise RuntimeError(f"unsupported_protocol:{protocol}")
 
 
@@ -582,6 +633,129 @@ class ProviderClient:
         if not text.strip():
             raise RuntimeError("empty_provider_response")
         return text, data
+
+
+    def _openai_compatible_stream(
+        self, provider: RegisteredProvider, model: str, req: RouteRequest
+    ) -> Iterator[tuple[str, str | None]]:
+        payload = {
+            "model": model,
+            "messages": self._messages(req),
+            "temperature": 0.2,
+            "stream": True,
+        }
+        budget = max_output_tokens()
+        if budget:
+            payload["max_tokens"] = budget
+        base = provider.spec.base_url.rstrip("/")
+        chat_path = "/v1/chat/completions" if _is_cloudflare_workers_ai(base) else "/chat/completions"
+        headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
+        finish_reason: str | None = None
+        with httpx.Client(timeout=req.timeout_s, follow_redirects=False, trust_env=False) as client:
+            response = client.send(
+                client.build_request("POST", base + chat_path, headers=headers, json=payload),
+                stream=True,
+            )
+            try:
+                if budget and response.status_code == 400:
+                    # Some free endpoints reject the budget instead of clamping it.
+                    response.close()
+                    payload.pop("max_tokens", None)
+                    response = client.send(
+                        client.build_request("POST", base + chat_path, headers=headers, json=payload),
+                        stream=True,
+                    )
+                response.raise_for_status()
+                for event in sse_objects(response):
+                    for choice in event.get("choices") or ():
+                        if not isinstance(choice, dict):
+                            continue
+                        delta = choice.get("delta") or {}
+                        text = delta.get("content")
+                        if isinstance(text, str) and text:
+                            yield ("delta", text)
+                        reason = choice.get("finish_reason")
+                        if isinstance(reason, str) and reason:
+                            finish_reason = reason
+            finally:
+                response.close()
+        yield ("finish", finish_reason)
+
+
+    def _anthropic_stream(
+        self, provider: RegisteredProvider, model: str, req: RouteRequest
+    ) -> Iterator[tuple[str, str | None]]:
+        # Message history belongs to the router; only the task is sent here,
+        # the same shape the non-streaming path uses.
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": req.task}],
+            "max_tokens": max_output_tokens() or 2048,
+            "stream": True,
+        }
+        headers = {
+            "x-api-key": provider.api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        finish_reason: str | None = None
+        with httpx.Client(timeout=req.timeout_s, follow_redirects=False, trust_env=False) as client:
+            response = client.send(
+                client.build_request(
+                    "POST", provider.spec.base_url.rstrip("/") + "/v1/messages",
+                    headers=headers, json=payload,
+                ),
+                stream=True,
+            )
+            try:
+                response.raise_for_status()
+                for event in sse_objects(response):
+                    kind = event.get("type")
+                    if kind == "content_block_delta":
+                        text = (event.get("delta") or {}).get("text")
+                        if isinstance(text, str) and text:
+                            yield ("delta", text)
+                    elif kind == "message_delta":
+                        reason = (event.get("delta") or {}).get("stop_reason")
+                        if isinstance(reason, str) and reason:
+                            finish_reason = reason
+                    elif kind == "error":
+                        raise RuntimeError("provider_stream_error")
+            finally:
+                response.close()
+        yield ("finish", finish_reason)
+
+
+    def _gemini_stream(
+        self, provider: RegisteredProvider, model: str, req: RouteRequest
+    ) -> Iterator[tuple[str, str | None]]:
+        url = provider.spec.base_url.rstrip("/") + f"/models/{model}:streamGenerateContent"
+        payload = {"contents": [{"parts": [{"text": req.task}]}]}
+        finish_reason: str | None = None
+        with httpx.Client(timeout=req.timeout_s, follow_redirects=False, trust_env=False) as client:
+            response = client.send(
+                client.build_request(
+                    "POST", url, params={"key": provider.api_key, "alt": "sse"},
+                    json=payload,
+                ),
+                stream=True,
+            )
+            try:
+                response.raise_for_status()
+                for event in sse_objects(response):
+                    for candidate in event.get("candidates") or ():
+                        if not isinstance(candidate, dict):
+                            continue
+                        for part in (candidate.get("content") or {}).get("parts") or ():
+                            text = part.get("text") if isinstance(part, dict) else None
+                            if isinstance(text, str) and text:
+                                yield ("delta", text)
+                        reason = candidate.get("finishReason")
+                        if isinstance(reason, str) and reason:
+                            finish_reason = reason
+            finally:
+                response.close()
+        yield ("finish", finish_reason)
 
 
 # Backward compatible name used by existing tests.

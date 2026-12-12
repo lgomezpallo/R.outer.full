@@ -2,13 +2,15 @@ from __future__ import annotations
 import os
 import base64
 import binascii
+import json
 import re
 import secrets
 import time
 import threading
 from pathlib import Path
+from typing import Iterator
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .billing import offline_only
@@ -131,6 +133,9 @@ class RouteInput(BaseModel):
     application_name: str = "unknown"
     decompose: bool | None = None
     max_subtasks: int = Field(default=12, ge=1, le=50)
+    # Streaming needs both this flag and Accept: text/event-stream. Without
+    # both, /route answers exactly as before.
+    stream: bool = False
 
 def _startup_has_eligible_inference() -> bool:
     """Only explicit free-model eligibility can schedule opt-in startup checks.
@@ -804,10 +809,9 @@ def _validated_images(images: list[str]) -> tuple[str, ...]:
 
 
 
-@app.post("/route")
-def route(payload: RouteInput, app_identity: str = Depends(require_auth)):
+def _route_request(payload: RouteInput, app_identity: str) -> RouteRequest:
     images = _validated_images(payload.images)
-    req = RouteRequest(
+    return RouteRequest(
         task=payload.task,
         context=_enriched_context(payload.task, payload.context),
         conversation=tuple((m.role, m.content) for m in payload.conversation if m.role in ("user", "assistant") and m.content),
@@ -824,6 +828,9 @@ def route(payload: RouteInput, app_identity: str = Depends(require_auth)):
         decompose=False if images else payload.decompose,
         max_subtasks=payload.max_subtasks,
     )
+
+
+def _route_json(req: RouteRequest) -> dict:
     result = router.process(req)
     return {
         "ok": result.ok,
@@ -839,6 +846,51 @@ def route(payload: RouteInput, app_identity: str = Depends(require_auth)):
         "finish_reason": result.finish_reason,
         "truncated": is_truncated(result.finish_reason),
     }
+
+
+def _sse(event: dict) -> str:
+    return "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+
+
+def _sse_events(events: Iterator[dict]) -> Iterator[str]:
+    """Forward router events as SSE, one chunk at a time."""
+    finish_reason: str | None = None
+    for event in events:
+        if "delta" in event:
+            yield _sse({"delta": event["delta"]})
+        elif "finish" in event:
+            finish_reason = event["finish"]
+        elif event.get("ok") is False:
+            # The answer cannot be completed; say so and close.
+            yield _sse({"ok": False})
+            return
+    yield _sse({"done": True, "finish_reason": "length" if is_truncated(finish_reason) else "stop"})
+    yield "data: [DONE]\n\n"
+
+
+@app.post("/route")
+def route(
+    payload: RouteInput,
+    app_identity: str = Depends(require_auth),
+    accept: str | None = Header(default=None),
+):
+    req = _route_request(payload, app_identity)
+    wants_stream = payload.stream is True and bool(accept) and "text/event-stream" in accept.lower()
+    if not wants_stream:
+        return _route_json(req)
+    if not router.supports_streaming():
+        # Explicit fallback: a provider that cannot stream gets a normal JSON
+        # answer, never an empty SSE stream.
+        return _route_json(req)
+    return StreamingResponse(
+        _sse_events(router.stream(req)),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 

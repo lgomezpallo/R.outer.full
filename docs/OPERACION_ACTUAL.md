@@ -8,8 +8,9 @@ Actualizado: 2026-10-10. Estado registrado durante migración; verificar tras ca
 - **No guardar secretos, tokens, claves privadas ni contenidos de bases de datos en Git.**
 
 ## Oracle — VM nueva
-- Instancia: `instance-20261010-0843`; Ubuntu 24.04; Oracle Always Free E2.1.Micro, 1 GB RAM.
-- IP pública observada: `164.152.45.71` (puede cambiar; verificar).
+- Instancia: `instance-20261121-1245` (reemplaza a `instance-20261010-0843`); Ubuntu 24.04; Oracle Always Free E2.1.Micro, 1 GB RAM.
+- IP pública observada: `164.152.45.71` hasta 2026-12-01; desde 2026-12-12 la instancia responde en `144.22.213.171`. La IP puede cambiar: verificarla con `curl -s -4 https://ifconfig.me` en la VM antes de usarla.
+- El clon del Router estaba en la rama `feat/operator-free-models` (commit `8a986b2`) y sin rama de seguimiento, por lo que `git pull` no actualizaba nada. Desde 2026-12-12 está en `main`, siguiendo a `origin/main`.
 - Usuario: `ubuntu`.
 - Carpeta raíz: `/home/ubuntu/Proyecto`.
 - `Aplicaciones/IAchat`: clon de `lgomezpallo/I.achat.Full` (privado); entorno `.venv`; servicio `iachat.service`, `127.0.0.1:8000`.
@@ -50,7 +51,8 @@ Al modificar cualquier componente: registrar motivo, ubicación, servicio, depen
 - Código en `origin/main` (commit `8f46e6e`): presupuesto de salida explícito y acotado en `router/client.py`, normalización de `finish_reason` en los tres protocolos (OpenAI, Anthropic, Gemini), reintento sin `max_tokens` si un endpoint gratuito responde 400, y señal de corte expuesta en `router/api.py` (`finish_reason`, `truncated`; `/v1/chat/completions` devuelve `length` en lugar de `stop`).
 - Variable: `ROUTER_MAX_OUTPUT_TOKENS` (por defecto 2048; rango útil 256–8192; `0` = no enviar tope y dejar que decida el proveedor). Se define en systemd, nunca en Git.
 - Prueba efectuada: `tests/test_finish_reason_signal.py` (8 casos, offline, en verde).
-- **Pendiente en Oracle**: la VM no responde en el puerto 22, por lo que el último despliegue exitoso sigue siendo el del 2026-10-25 y allí corre una versión anterior. IAchat seguirá viendo cortes sin señal hasta desplegar.
+- **Desplegado en Oracle el 2026-12-12** (commit `89317d0`) por `git pull` y reinicio de `router.service`. Verificado con `curl -N`: `/route` devuelve los deltas por separado, cierra con `finish_reason` y `[DONE]`, y el mismo pedido sin `stream` sigue devolviendo JSON con el campo `text`.
+- **Pendiente**: el despliegue por CI no funciona en la VM nueva porque la clave del secret `ORACLE_SSH_PRIVATE_KEY` no está en `authorized_keys`. Hasta corregirlo, el despliegue es manual desde la VM.
 - **Pendiente en IAchat**: consumir `truncated`/`finish_reason` y pedir la continuación cuando la respuesta se corte.
 
 ## Cambio de conversación estructurada (2026-10-10)

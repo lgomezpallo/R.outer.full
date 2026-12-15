@@ -28,23 +28,6 @@ echo "local_unique_commits=$LOCAL_UNIQUE_COMMITS"
 echo "untracked_files_not_included=$UNTRACKED_COUNT"
 echo "oracle_head=$(git -C "$APP" rev-parse --short HEAD)"
 echo "upstream_head=$(git -C "$APP" rev-parse --short "$UPSTREAM")"
-# Temporary read-only live route smoke: prints status labels only, never secrets.
-if sudo -n test -r /etc/iachat-router.env; then
-  ( sudo -n bash -c 'set -a; . /etc/iachat-router.env; set +a
-    curl -sS --max-time 45 -X POST http://127.0.0.1:8010/route \
-      -H "Authorization: Bearer $ROUTER_TOKEN" -H "Content-Type: application/json" \
-      -d "{\"task\":\"Decime hola\",\"timeout_s\":30}"'
-  ) |
-  python3 -c 'import json,sys
-raw=sys.stdin.read()
-try:
-    d=json.loads(raw)
-    print("live_route_ok=%s provider=%s model=%s error=%s text_len=%s" % (d.get("ok"), d.get("provider"), d.get("model"), d.get("error"), len(d.get("text") or "")))
-except Exception:
-    print("live_route_invalid_response")' || echo "live_route_check=failed"
-else
-  echo "live_route_check=env_unreadable"
-fi
 # Classify untracked paths without printing names or contents to public CI.
 # An untracked file may be local-only source, data, or a secret.
 git -C "$APP" ls-files --others --exclude-standard -z | python3 -c '

@@ -1,4 +1,4 @@
-"""Cloudflare inventory is not a free-tier attestation or permission to spend."""
+"""Cloudflare inventory marks non-paid Workers AI models free; paid-only stay blocked."""
 import httpx
 import pytest
 
@@ -20,7 +20,7 @@ def _cloudflare():
     return ProviderSpec("cloudflare", ("cloudflare",), BASE, models=())
 
 
-def test_cloudflare_paginates_entire_inventory_but_blocks_unverified_billing(monkeypatch, tmp_path):
+def test_cloudflare_paginates_entire_inventory_and_marks_free_except_paid_only(monkeypatch, tmp_path):
     models = [f"@cf/vendor/chat-model-{i:03d}" for i in range(204)] + [PAID]
     seen = []
 
@@ -51,20 +51,18 @@ def test_cloudflare_paginates_entire_inventory_but_blocks_unverified_billing(mon
     assert len(discovered) == 205
     assert seen == [1, 2, 3]
     assert billing[PAID] == "paid"
-    assert all(billing[model] == "unknown" for model in models[:-1])
+    assert all(billing[model] == "free" for model in models[:-1])
 
     catalog = ProviderCatalog(providers=(_cloudflare(),), storage_path=tmp_path / "catalog.json")
     provider.spec = catalog.merge_discovered_models("cloudflare", discovered, billing)
     coverage = model_coverage([provider], RouteRequest("hola"))
     assert coverage["totals"]["cataloged_models"] == 205
-    assert coverage["totals"]["eligible_models"] == 0
-    assert coverage["providers"][0]["excluded_by_reason"] == {
-        "billing_unverified": 204, "billing_paid": 1,
-    }
-    assert rank([provider], RouteRequest("hola")) == []
+    assert coverage["totals"]["eligible_models"] == 204
+    assert coverage["providers"][0]["excluded_by_reason"] == {"billing_paid": 1}
+    assert len(rank([provider], RouteRequest("hola"))) == 204
     reloaded = ProviderCatalog(providers=(_cloudflare(),), storage_path=tmp_path / "catalog.json")
     assert next(m for m in reloaded.get("cloudflare").models if m.id == PAID).billing_status == "paid"
-    assert next(m for m in reloaded.get("cloudflare").models if m.id == models[0]).billing_status == "unknown"
+    assert next(m for m in reloaded.get("cloudflare").models if m.id == models[0]).billing_status == "free"
 
 
 def test_cloudflare_truncated_pagination_fails_instead_of_persisting_partial(monkeypatch):
@@ -101,9 +99,9 @@ def test_cloudflare_billing_status_cannot_override_account_plan_check(tmp_path):
     assert report["totals"]["eligible_models"] == 1
     assert report["providers"][0]["excluded_by_reason"] == {"billing_paid": 1}
     catalog.merge_discovered_models("cloudflare", ["@cf/vendor/chat-free"], {
-        "@cf/vendor/chat-free": "unknown",
+        "@cf/vendor/chat-free": "free",
     })
-    assert next(m for m in catalog.get("cloudflare").models if m.id == "@cf/vendor/chat-free").billing_status == "unknown"
+    assert next(m for m in catalog.get("cloudflare").models if m.id == "@cf/vendor/chat-free").billing_status == "free"
 
 
 class NoUnapprovedInference:

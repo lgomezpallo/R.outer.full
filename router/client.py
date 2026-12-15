@@ -189,8 +189,9 @@ class ProviderClient:
             raise RuntimeError(f"inventory_blocked:{endpoint_block}")
         base = provider.spec.base_url.rstrip("/")
         if _is_cloudflare_workers_ai(base):
-            # Inventory is not billing authorization. Include even known paid
-            # models for honest diagnostics, but never infer a free account plan.
+            # Policy: Workers AI models are eligible as free, except the known
+            # paid-only list. The free account has a daily quota, so a 429 is
+            # handled as quota exhaustion. Paid-only models stay blocked.
             result: list[str] = []
             billing: dict[str, str] = {}
             with httpx.Client(timeout=timeout_s, follow_redirects=False, trust_env=False) as client:
@@ -210,7 +211,7 @@ class ProviderClient:
                         model_id = item.get("name") if isinstance(item, dict) else None
                         if isinstance(model_id, str) and model_id.startswith("@cf/") and len(model_id) <= 200:
                             result.append(model_id)
-                            billing[model_id] = "paid" if model_id in CLOUDFLARE_PAID_ONLY else "unknown"
+                            billing[model_id] = "paid" if model_id in CLOUDFLARE_PAID_ONLY else "free"
                     if len(source) < 100:
                         break
                 else:

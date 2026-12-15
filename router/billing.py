@@ -18,8 +18,10 @@ NVIDIA_ROUTING_ALLOWLIST = frozenset({
 })
 
 # These Cloudflare models explicitly require paid billing or prepaid credits.
-# Other Workers AI models are NOT automatically free: Cloudflare's daily
-# neuron allocation depends on account plan and remaining quota.
+# Policy decision: other Workers AI models are accepted as free and discovered
+# with billing_status="free". The free plan has a daily neuron quota, so a 429
+# means quota exhaustion, not permission to spend. The paid-only list stays
+# blocked even if a catalog row marks it free.
 CLOUDFLARE_PAID_ONLY = frozenset({
     "@cf/moonshotai/kimi-k2.6",
     "@cf/moonshotai/kimi-k2.7-code",

@@ -45,6 +45,17 @@ jobs:
           echo "router_service=$(systemctl is-active router.service || true)"
           echo "caddy_service=$(systemctl is-active caddy || true)"
           echo "router_health=$(curl -fsS --max-time 10 http://127.0.0.1:8010/health | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status"))')"
+          echo "router_environment_files=$(systemctl show router.service -p EnvironmentFiles --value)"
+          sudo -n python3 - <<'PY'
+          import os
+          from pathlib import Path
+          for name in ("router-service.env", "router-providers.env", "iachat-router.env"):
+              path = Path("/etc") / name
+              keys = []
+              if path.is_file():
+                  keys = sorted({line.partition("=")[0].strip() for line in path.read_text().splitlines() if "=" in line and not line.lstrip().startswith("#")})
+              print(f"env_file={name} exists={path.is_file()} keys={','.join(keys)}")
+          PY
           sudo -n python3 - <<'PY'
           import re
           from pathlib import Path

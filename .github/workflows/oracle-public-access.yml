@@ -1,0 +1,66 @@
+name: Router Oracle public access
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Inspect public access state or configure HTTPS for the current Oracle IP'
+        type: choice
+        required: true
+        default: inspect
+        options:
+          - inspect
+          - configure
+
+permissions:
+  contents: read
+
+concurrency:
+  group: router-oracle-public-access
+  cancel-in-progress: false
+
+jobs:
+  oracle-public-access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Inspect or configure Caddy for Router
+        env:
+          SSH_HOST: ${{ secrets.ORACLE_SSH_HOST }}
+          SSH_USER: ${{ secrets.ORACLE_SSH_USER }}
+          SSH_KEY: ${{ secrets.ORACLE_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.ORACLE_SSH_KNOWN_HOSTS }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_HOST" && test -n "$SSH_USER" && test -n "$SSH_KEY" && test -n "$SSH_KNOWN_HOSTS"
+          umask 077
+          mkdir -p ~/.ssh
+          trap 'rm -f ~/.ssh/router_oracle ~/.ssh/known_hosts' EXIT
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/router_oracle
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/router_oracle ~/.ssh/known_hosts
+          ssh -i ~/.ssh/router_oracle -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" "MODE=$MODE bash -se" <<'REMOTE'
+          set -euo pipefail
+          echo "router_service=$(systemctl is-active router.service || true)"
+          echo "caddy_service=$(systemctl is-active caddy || true)"
+          echo "router_health=$(curl -fsS --max-time 10 http://127.0.0.1:8010/health | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status"))')"
+          sudo -n python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          config = Path("/etc/caddy/Caddyfile")
+          if not config.is_file():
+              raise SystemExit("caddyfile=missing")
+          text = config.read_text()
+          print("caddyfile=present")
+          safe = []
+          for line in text.splitlines():
+              line = re.sub(r"(\$2[aby]\$)\S+", r"\1<HASH>", line)
+              line = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9_~.\-]+", r"\1<TOKEN>", line)
+              safe.append(line)
+          print("caddyfile_sanitized_begin")
+          print("\n".join(safe))
+          print("caddyfile_sanitized_end")
+          PY
+          REMOTE

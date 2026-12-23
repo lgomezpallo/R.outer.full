@@ -1,6 +1,10 @@
 # Inventario operativo — Todo de Cero
 Actualizado: 2026-10-10. Estado registrado durante migración; verificar tras cada cambio.
 
+## Prioridad registrada (2026-12-15)
+- **P1:** sacar este proyecto de la PC a un espacio de trabajo en la nube, para que Freebuff pueda trabajar sobre GitHub aunque la PC esté apagada o Desktop esté cerrado. El router en Oracle ya funciona sin la PC; esto aplica al espacio de trabajo de código.
+- **P2:** mantener cooldown persistente ante HTTP 429 y su test de regresión. El cooldown ya existe en `router/router.py`, `router/state.py` y `router/selector.py`; el test nuevo cubre el caso real OpenRouter 429 → Cloudflare.
+
 ## Decisiones vigentes
 - Organización lógica: `Aplicaciones/`, `Herramientas/`, `Reutilizables/`. No se crea un servicio CoreX ni un coordinador adicional.
 - GitHub: fuente de código, versiones, documentación y CI. Render: despliegues existentes que se conservan como alternativa. Oracle: objetivo de ejecución principal, para evitar arranque en frío y límites de uso de Render.

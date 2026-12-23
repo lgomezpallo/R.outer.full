@@ -36,6 +36,7 @@ def _provider(name, *models, priority=50):
     endpoints = {
         "groq": "https://api.groq.com/openai/v1",
         "openrouter": "https://openrouter.ai/api/v1",
+        "cloudflare": "https://api.cloudflare.com/client/v4/accounts/test-account/ai",
     }
     return ProviderSpec(
         id=name,
@@ -246,3 +247,39 @@ def test_openrouter_provider_wide_429_does_not_retry_other_models_on_same_provid
     assert not response.ok and response.error == "all_attempts_failed"
     assert client.calls == [("openrouter", "free-primary:free")]
     assert router.registry.all()[0].state.available is False
+
+
+def test_openrouter_429_falls_back_to_cloudflare_and_stays_cooling(
+    tmp_path, hypothetical_account_approval,
+):
+    from time import time
+    client = ScriptedClient({
+        ("openrouter", "primary:free"): [_http_error(429)],
+        ("cloudflare", "@cf/vendor/chat-1"): ["from cloudflare", "again"],
+    })
+    router, store = _router(
+        tmp_path, client,
+        _provider("openrouter", _model("primary:free", priority=90), priority=90),
+        _provider("cloudflare", _model("@cf/vendor/chat-1"), priority=10),
+        max_retries=1,
+    )
+    first = router.route(RouteRequest("hola", decompose=False))
+    assert first.ok and first.provider == "cloudflare"
+    assert first.text == "from cloudflare"
+    assert client.calls == [
+        ("openrouter", "primary:free"), ("cloudflare", "@cf/vendor/chat-1"),
+    ]
+    openrouter = next(p for p in router.registry.all() if p.spec.id == "openrouter")
+    assert openrouter.state.available is False
+    assert openrouter.state.cooldown_until > time() + 800
+    assert store.load_provider_runtime("openrouter")["cooldown_until"] > time() + 800
+
+    second = router.route(RouteRequest("hola", decompose=False))
+    assert second.ok and second.provider == "cloudflare"
+    assert second.text == "again"
+    # The second request skips the cooling provider instead of sending it 429 again.
+    assert client.calls == [
+        ("openrouter", "primary:free"),
+        ("cloudflare", "@cf/vendor/chat-1"),
+        ("cloudflare", "@cf/vendor/chat-1"),
+    ]

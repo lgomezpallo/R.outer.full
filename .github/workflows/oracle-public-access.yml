@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Inspect public access state or configure HTTPS for the current Oracle IP'
+        description: 'Inspect or configure authenticated HTTPS for the existing Router domain'
         type: choice
         required: true
         default: inspect
@@ -24,6 +24,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Check settings
+        env:
+          SSH_HOST: ${{ secrets.ORACLE_SSH_HOST }}
+          SSH_USER: ${{ secrets.ORACLE_SSH_USER }}
+          SSH_KEY: ${{ secrets.ORACLE_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.ORACLE_SSH_KNOWN_HOSTS }}
+          BASIC_AUTH_USER: ${{ secrets.ROUTER_PUBLIC_BASIC_AUTH_USER }}
+          BASIC_AUTH_PASSWORD: ${{ secrets.ROUTER_PUBLIC_BASIC_AUTH_PASSWORD }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_HOST" && test -n "$SSH_USER" && test -n "$SSH_KEY" && test -n "$SSH_KNOWN_HOSTS"
+          if test "$MODE" = configure; then
+            test -n "$BASIC_AUTH_USER" && test -n "$BASIC_AUTH_PASSWORD"
+          fi
+
       - name: Inspect or configure Caddy for Router
         env:
           SSH_HOST: ${{ secrets.ORACLE_SSH_HOST }}
@@ -31,32 +47,26 @@ jobs:
           SSH_KEY: ${{ secrets.ORACLE_SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.ORACLE_SSH_KNOWN_HOSTS }}
           MODE: ${{ inputs.mode }}
+          BASIC_AUTH_USER: ${{ secrets.ROUTER_PUBLIC_BASIC_AUTH_USER }}
+          BASIC_AUTH_PASSWORD: ${{ secrets.ROUTER_PUBLIC_BASIC_AUTH_PASSWORD }}
         run: |
           set -euo pipefail
-          test -n "$SSH_HOST" && test -n "$SSH_USER" && test -n "$SSH_KEY" && test -n "$SSH_KNOWN_HOSTS"
           umask 077
           mkdir -p ~/.ssh
           trap 'rm -f ~/.ssh/router_oracle ~/.ssh/known_hosts' EXIT
           printf '%s\n' "$SSH_KEY" > ~/.ssh/router_oracle
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/router_oracle ~/.ssh/known_hosts
-          ssh -i ~/.ssh/router_oracle -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" "MODE=$MODE bash -se" <<'REMOTE'
+          {
+            printf '%s\n' "$BASIC_AUTH_USER"
+            printf '%s\n' "$BASIC_AUTH_PASSWORD"
+            cat <<'REMOTE'
           set -euo pipefail
           echo "router_service=$(systemctl is-active router.service || true)"
           echo "caddy_service=$(systemctl is-active caddy || true)"
           echo "router_health=$(curl -fsS --max-time 10 http://127.0.0.1:8010/health | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status"))')"
-          echo "router_environment_files=$(systemctl show router.service -p EnvironmentFiles --value)"
-          sudo -n python3 - <<'PY'
-          import os
-          from pathlib import Path
-          for name in ("router-service.env", "router-providers.env", "iachat-router.env"):
-              path = Path("/etc") / name
-              keys = []
-              if path.is_file():
-                  keys = sorted({line.partition("=")[0].strip() for line in path.read_text().splitlines() if "=" in line and not line.lstrip().startswith("#")})
-              print(f"env_file={name} exists={path.is_file()} keys={','.join(keys)}")
-          PY
-          sudo -n python3 - <<'PY'
+          if test "${MODE:-}" = inspect; then
+            sudo -n python3 - <<'PY'
           import re
           from pathlib import Path
 
@@ -74,4 +84,208 @@ jobs:
           print("\n".join(safe))
           print("caddyfile_sanitized_end")
           PY
+            exit 0
+          fi
+          test "${MODE:-}" = configure
+          umask 077
+          CREDS_FILE=$(mktemp)
+          trap 'rm -f "$CREDS_FILE"' EXIT
+          printf '%s\n%s\n' "$BASIC_AUTH_USER" "$BASIC_AUTH_PASSWORD" > "$CREDS_FILE"
+          sudo -n python3 - "$CREDS_FILE" <<'PY'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          config = Path("/etc/caddy/Caddyfile")
+          domain = "routeria.duckdns.org"
+          creds = Path(sys.argv[1]).read_text().splitlines()
+          if len(creds) < 2:
+              raise SystemExit("missing_basic_auth_credentials")
+          username = creds[0].strip()
+          password = creds[1]
+          if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", username):
+              raise SystemExit("invalid_basic_auth_username")
+          if len(password) < 16:
+              raise SystemExit("basic_auth_password_too_short")
+
+          env_path = Path("/etc/iachat-router.env")
+          env_values = {}
+          for line in env_path.read_text().splitlines():
+              if "=" in line and not line.lstrip().startswith("#"):
+                  key, value = line.split("=", 1)
+                  env_values[key.strip()] = value.strip().strip('"').strip("'")
+          token = env_values.get("ROUTER_IACHAT_TOKEN") or env_values.get("ROUTER_SERVICE_TOKEN")
+          if not token or not re.fullmatch(r"[A-Za-z0-9_~.-]{20,200}", token):
+              raise SystemExit("router_token_unavailable")
+
+          if not config.is_file():
+              raise SystemExit("caddyfile_missing")
+          original = config.read_text()
+
+          def find_block(text, name):
+              match = re.search(r"(?m)^[ \t]*" + re.escape(name) + r"[ \t]*\{", text)
+              if not match:
+                  return None
+              depth = 0
+              for index in range(match.end() - 1, len(text)):
+                  if text[index] == "{":
+                      depth += 1
+                  elif text[index] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return match.start(), index + 1
+              raise SystemExit("caddy_block_malformed")
+
+          version = subprocess.check_output(["caddy", "version"], text=True).strip()
+          directive = "basic_auth"
+          match = re.search(r"v?(\d+)\.(\d+)", version)
+          if match and (int(match.group(1)), int(match.group(2))) < (2, 8):
+              directive = "basicauth"
+          password_hash = subprocess.check_output(
+              ["caddy", "hash-password", "--plaintext", password], text=True
+          ).strip()
+          if not password_hash.startswith("$2"):
+              raise SystemExit("password_hash_failed")
+
+          def block_for(directive_name):
+              return (
+                  f"{domain} {{\n"
+                  "    encode gzip\n"
+                  f"    {directive_name} {{\n"
+                  f"        {username} {password_hash}\n"
+                  "    }\n"
+                  "    reverse_proxy 127.0.0.1:8010 {\n"
+                  f'        header_up Authorization "Bearer {token}"\n'
+                  "    }\n"
+                  "}\n"
+              )
+
+          def redact(text):
+              text = re.sub(r"(?i)(Bearer\s+)\S+", r"\1<TOKEN>", text)
+              text = re.sub(r"(\$2[aby]\$)\S+", r"\1<HASH>", text)
+              return text
+
+          def candidate(directive_name):
+              block = block_for(directive_name)
+              span = find_block(original, domain)
+              if span:
+                  start, end = span
+                  return original[:start] + block.rstrip() + original[end:]
+              return original.rstrip() + "\n\n# === ROUTER PUBLIC ===\n" + block.rstrip() + "\n# === FIN ROUTER PUBLIC ===\n"
+
+          chosen = None
+          last_error = ""
+          for attempt in (directive, "basicauth" if directive == "basic_auth" else "basic_auth"):
+              text = candidate(attempt)
+              config.write_text(text)
+              result = subprocess.run(
+                  ["caddy", "validate", "--config", str(config)],
+                  capture_output=True,
+                  text=True,
+              )
+              if result.returncode == 0:
+                  chosen = attempt
+                  break
+              last_error = redact((result.stderr or "")[-800:])
+              config.write_text(original)
+          if not chosen:
+              config.write_text(original)
+              print("validation_error=" + last_error)
+              raise SystemExit("caddy_validation_failed")
+
+          backup = config.with_name("Caddyfile.before-router-public-" + time.strftime("%Y%m%d-%H%M%S"))
+          shutil.copy2(config, backup)
+          stat = config.stat()
+          os.chmod(config, stat.st_mode & 0o777)
+          os.chown(config, stat.st_uid, stat.st_gid)
+          try:
+              subprocess.run(["systemctl", "reload", "caddy"], check=True, capture_output=True, text=True)
+          except subprocess.CalledProcessError as error:
+              config.write_text(original)
+              os.chmod(config, stat.st_mode & 0o777)
+              os.chown(config, stat.st_uid, stat.st_gid)
+              subprocess.run(["systemctl", "reload", "caddy"], check=False)
+              print("reload_error=" + redact((error.stderr or "")[-500:]))
+              raise SystemExit("caddy_reload_failed")
+
+          print(f"public_access_configured domain={domain} directive={chosen} basic_auth=yes route_token=injected")
+          PY
           REMOTE
+          } | ssh -i ~/.ssh/router_oracle -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" 'IFS= read -r BASIC_AUTH_USER; IFS= read -r BASIC_AUTH_PASSWORD; export BASIC_AUTH_USER BASIC_AUTH_PASSWORD; MODE='"$MODE"' bash -se'
+
+      - name: Verify public HTTPS health and route
+        if: ${{ inputs.mode == 'configure' }}
+        env:
+          ROUTER_PUBLIC_USER: ${{ secrets.ROUTER_PUBLIC_BASIC_AUTH_USER }}
+          ROUTER_PUBLIC_PASSWORD: ${{ secrets.ROUTER_PUBLIC_BASIC_AUTH_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = "https://routeria.duckdns.org"
+          auth = "Basic " + base64.b64encode(
+              (os.environ["ROUTER_PUBLIC_USER"] + ":" + os.environ["ROUTER_PUBLIC_PASSWORD"]).encode()
+          ).decode()
+
+          try:
+              with urllib.request.urlopen(base + "/health", timeout=20) as response:
+                  unauth_code = response.status
+          except urllib.error.HTTPError as error:
+              unauth_code = error.code
+          print("unauth_health=" + str(unauth_code))
+          assert unauth_code == 401
+
+          def call(path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(
+                  base + path,
+                  data=data,
+                  headers={"Authorization": auth, "Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      body = response.read()
+                      return response.status, json.loads(body) if body else None
+              except urllib.error.HTTPError as error:
+                  return error.code, None
+
+          health = None
+          for attempt in range(1, 4):
+              status, health = call("/health")
+              print(f"authenticated_health_attempt={attempt} http={status} health={health.get('status') if health else None}")
+              if status == 200 and health and health.get("status") == "ok":
+                  break
+              time.sleep(3)
+          else:
+              raise SystemExit("health_failed")
+
+          for attempt in range(1, 4):
+              status, result = call(
+                  "/route",
+                  {
+                      "task": "Respondé solo con la palabra hola",
+                      "requirements": [],
+                      "timeout_s": 45,
+                  },
+              )
+              ok = bool(result and result.get("ok") is True and result.get("text"))
+              print(
+                  f"public_route_attempt={attempt} http={status} ok={ok} "
+                  f"provider={result.get('provider') if result else None} "
+                  f"text_len={len((result or {}).get('text') or '')}"
+              )
+              if ok:
+                  break
+              time.sleep(5)
+          else:
+              raise SystemExit("route_failed")
+          PY
